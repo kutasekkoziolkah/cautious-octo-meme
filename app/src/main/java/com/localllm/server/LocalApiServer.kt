@@ -1,6 +1,7 @@
 package com.localllm.server
 
 import android.content.Context
+import android.util.Log
 import com.localllm.data.ModelFile
 import com.localllm.data.ModelRepository
 import com.localllm.data.SettingsStore
@@ -29,6 +30,8 @@ import java.net.Socket
 import java.util.Collections
 import java.util.Locale
 import java.util.UUID
+
+private const val TAG = "LocalApiServer"
 
 /**
  * Minimalny serwer HTTP zgodny z podstawowym API OpenAI:
@@ -475,15 +478,21 @@ class LocalApiServer(
     private fun resolveModel(requested: String?): ModelFile? {
         val models = repo.listModels()
         if (models.isEmpty()) return null
+        val loadedPath = LocalLlmEngine.loaded.value?.path
         if (requested.isNullOrBlank()) {
-            val loadedPath = LocalLlmEngine.loaded.value?.path
             return models.firstOrNull { it.path == loadedPath } ?: models.first()
         }
         val wanted = requested.trim()
-        return models.firstOrNull {
+        // Klienci OpenAI często mają wpisany na sztywno model (np. "qwen2_5"), którego nazwa
+        // nie odpowiada plikowi w aplikacji. Skoro w telefonie jest zwykle jeden model,
+        // przyjmujemy nieznaną nazwę i kierujemy żądanie do załadowanego lub pierwszego modelu.
+        val exact = models.firstOrNull {
             it.name.equals(wanted, ignoreCase = true) ||
                 it.name.removeSuffix(".gguf").equals(wanted, ignoreCase = true)
         }
+        if (exact != null) return exact
+        Log.i(TAG, "Nieznana nazwa modelu w żądaniu (\"$wanted\") - używam dostępnego modelu")
+        return models.firstOrNull { it.path == loadedPath } ?: models.first()
     }
 
     private fun contentText(value: Any?): String {
