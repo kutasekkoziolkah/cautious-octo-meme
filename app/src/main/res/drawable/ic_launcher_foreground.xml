@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Dymek czatu -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,34h40a8,8 0 0 1 8,8v22a8,8 0 0 1 -8,8h-20l-13,11v-11h-7a8,8 0 0 1 -8,-8v-22a8,8 0 0 1 8,-8z" />
+    <!-- Kropki -->
+    <path
+        android:fillColor="#4F378B"
+        android:pathData="M42,50m-4,0a4,4 0 1,0 8,0a4,4 0 1,0 -8,0" />
+    <path
+        android:fillColor="#4F378B"
+        android:pathData="M54,50m-4,0a4,4 0 1,0 8,0a4,4 0 1,0 -8,0" />
+    <path
+        android:fillColor="#4F378B"
+        android:pathData="M66,50m-4,0a4,4 0 1,0 8,0a4,4 0 1,0 -8,0" />
+</vector>
