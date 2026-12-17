@@ -82,6 +82,9 @@ fun ModelsScreen(
         ) {
             state.loadingModelName?.let { LoadingModelCard(it) }
             state.importState?.let { ImportProgressCard(it) }
+            if (state.server.running) {
+                ServerStatusCard(state)
+            }
             state.error?.let { ErrorBanner(message = it, onDismiss = onDismissError) }
 
             if (state.models.isEmpty() && state.importState == null && state.loadingModelName == null) {
@@ -270,6 +273,39 @@ private fun ImportProgressCard(importState: ImportState) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+@Composable
+private fun ServerStatusCard(state: UiState) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Text(
+                text = "Serwer LAN działa (port ${state.server.port})",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+            )
+            val model = state.server.model
+            if (!model.isNullOrBlank()) {
+                Text(
+                    text = "Model: $model",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                )
+            }
+            state.server.urls.forEach { url ->
+                Text(
+                    text = url,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                )
+            }
         }
     }
 }

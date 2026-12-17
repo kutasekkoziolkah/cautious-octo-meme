@@ -19,6 +19,10 @@ class SettingsStore(context: Context) {
             contextSize = prefs.getInt("context_size", d.contextSize),
             threads = prefs.getInt("threads", d.threads),
             seed = prefs.getInt("seed", d.seed),
+            enableThinking = prefs.getBoolean("enable_thinking", d.enableThinking),
+            serverEnabled = prefs.getBoolean("server_enabled", d.serverEnabled),
+            serverPort = prefs.getInt("server_port", d.serverPort).coerceIn(1024, 65535),
+            serverApiKey = prefs.getString("server_api_key", d.serverApiKey) ?: "",
         )
     }
 
@@ -34,6 +38,10 @@ class SettingsStore(context: Context) {
             .putInt("context_size", s.contextSize)
             .putInt("threads", s.threads)
             .putInt("seed", s.seed)
+            .putBoolean("enable_thinking", s.enableThinking)
+            .putBoolean("server_enabled", s.serverEnabled)
+            .putInt("server_port", s.serverPort)
+            .putString("server_api_key", s.serverApiKey)
             .apply()
     }
 }

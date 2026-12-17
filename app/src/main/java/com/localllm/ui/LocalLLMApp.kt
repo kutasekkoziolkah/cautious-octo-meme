@@ -1,11 +1,16 @@
 package com.localllm.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.localllm.ChatViewModel
 import com.localllm.Screen
@@ -26,6 +31,23 @@ fun LocalLLMApp(viewModel: ChatViewModel) {
                 )
             }
             viewModel.importModel(uri)
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { }
+
+    // Prośba o powiadomienie, żeby pasek statusu serwera był widoczny na Androidzie 13+.
+    LaunchedEffect(state.settings.serverEnabled) {
+        if (state.settings.serverEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
     }
 
@@ -53,6 +75,7 @@ fun LocalLLMApp(viewModel: ChatViewModel) {
     if (state.showSettings) {
         SettingsSheet(
             settings = state.settings,
+            server = state.server,
             isGenerating = state.isGenerating,
             onDismiss = { viewModel.showSettings(false) },
             onApply = { viewModel.applySettings(it) },

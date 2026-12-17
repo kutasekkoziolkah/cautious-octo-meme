@@ -13,16 +13,21 @@ import com.localllm.data.ModelInfo
 import com.localllm.data.ModelRepository
 import com.localllm.data.Role
 import com.localllm.data.SettingsStore
-import com.localllm.llm.LlamaBridge
+import com.localllm.llm.GenerationParams
+import com.localllm.llm.GenerationResult
+import com.localllm.llm.LocalLlmEngine
+import com.localllm.llm.PromptMessage
+import com.localllm.server.LocalServerController
+import com.localllm.server.ServerState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import org.json.JSONObject
 
 enum class Screen { MODELS, CHAT }
 
@@ -40,6 +45,7 @@ data class UiState(
     val lastStats: GenerationStats? = null,
     val showSettings: Boolean = false,
     val error: String? = null,
+    val server: ServerState = ServerState(),
 ) {
     val loadedModel: ModelFile?
         get() = models.firstOrNull { it.path == loadedModelPath }
@@ -53,36 +59,37 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(UiState(settings = store.load()))
     val state: StateFlow<UiState> = _state.asStateFlow()
 
-    @Volatile private var handle: Long = 0L
     private var nextId: Long = 1L
 
-    // Generowanie działa poza viewModelScope, żeby po zamknięciu ekranu móc bezpiecznie
-    // dokończyć wywołanie JNI i dopiero potem zwolnić model.
     private val genScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val lifecycleLock = Any()
-
-    @Volatile private var generationInProgress = false
-    @Volatile private var destroyed = false
-    private var deferredFreeHandle: Long = 0L
 
     @Volatile private var pendingLoad: ModelFile? = null
     @Volatile private var needsReload = false
 
-    private var backendReady = false
-
     init {
         viewModelScope.launch(Dispatchers.IO) {
-            ensureBackend()
             val models = repo.listModels()
             _state.update { it.copy(models = models) }
         }
-    }
-
-    @Synchronized
-    private fun ensureBackend() {
-        if (!backendReady) {
-            LlamaBridge.nativeBackendInit()
-            backendReady = true
+        viewModelScope.launch {
+            LocalLlmEngine.loaded.collect { loaded ->
+                _state.update { st ->
+                    if (loaded == null) {
+                        st.copy(loadedModelPath = null, modelInfo = null)
+                    } else {
+                        st.copy(loadedModelPath = loaded.path, modelInfo = loaded.info)
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            LocalServerController.state.collect { server ->
+                _state.update { it.copy(server = server) }
+            }
+        }
+        val initial = _state.value.settings
+        if (initial.serverEnabled) {
+            LocalServerController.start(app, initial.serverPort, initial.serverApiKey)
         }
     }
 
@@ -124,16 +131,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteModel(model: ModelFile) {
         val s = _state.value
-        if (s.isGenerating) {
-            _state.update { it.copy(error = "Zatrzymaj generowanie, zanim usuniesz model.") }
+        if (s.isGenerating || LocalLlmEngine.isGenerating) {
+            _state.update { it.copy(error = "Trwa generowanie - poczekaj lub zatrzymaj je przed usunięciem modelu.") }
             return
         }
         if (s.loadingModelName != null) return
 
-        if (s.loadedModelPath == model.path) {
-            val h = handle
-            handle = 0L
-            if (h != 0L) LlamaBridge.nativeFreeModel(h)
+        val isLoaded = s.loadedModelPath == model.path || LocalLlmEngine.loaded.value?.path == model.path
+        if (isLoaded) {
             _state.update {
                 it.copy(
                     loadedModelPath = null,
@@ -147,6 +152,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         viewModelScope.launch(Dispatchers.IO) {
+            if (isLoaded) {
+                LocalLlmEngine.unload()
+            }
             repo.delete(model)
             val models = repo.listModels()
             _state.update { it.copy(models = models) }
@@ -167,7 +175,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
-        if (s.loadedModelPath == model.path && handle != 0L) {
+        if (LocalLlmEngine.loaded.value?.path == model.path) {
             _state.update { it.copy(screen = Screen.CHAT, error = null) }
             return
         }
@@ -185,23 +193,36 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(loadingModelName = modelName, error = null) }
 
         viewModelScope.launch(Dispatchers.IO) {
-            ensureBackend()
+            val result = LocalLlmEngine.load(
+                path = modelPath,
+                name = modelName,
+                contextSize = settings.contextSize,
+                threads = settings.threads,
+            )
 
-            // Zwalniamy poprzedni model PRZED wczytaniem nowego, żeby nie zabrakło pamięci RAM.
-            val old = handle
-            handle = 0L
-            if (old != 0L) LlamaBridge.nativeFreeModel(old)
-
-            val newHandle = try {
-                LlamaBridge.nativeLoadModel(modelPath, settings.contextSize, settings.threads, 0)
-            } catch (t: Throwable) {
-                0L
-            }
-
-            if (newHandle == 0L) {
-                val msg = runCatching { LlamaBridge.nativeLastError() }.getOrNull()
-                    ?.takeIf { it.isNotBlank() }
-                    ?: "nieznany błąd"
+            result.onSuccess { loaded ->
+                _state.update { st ->
+                    if (keepConversation) {
+                        st.copy(
+                            loadingModelName = null,
+                            loadedModelPath = modelPath,
+                            modelInfo = loaded.info,
+                            error = null,
+                        )
+                    } else {
+                        st.copy(
+                            screen = Screen.CHAT,
+                            loadingModelName = null,
+                            loadedModelPath = modelPath,
+                            modelInfo = loaded.info,
+                            messages = emptyList(),
+                            lastStats = null,
+                            streamingMessageId = null,
+                            error = null,
+                        )
+                    }
+                }
+            }.onFailure { err ->
                 _state.update {
                     it.copy(
                         loadingModelName = null,
@@ -211,61 +232,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         lastStats = null,
                         streamingMessageId = null,
                         screen = Screen.MODELS,
-                        error = "Nie udało się wczytać modelu: $msg",
-                    )
-                }
-                return@launch
-            }
-
-            if (destroyed) {
-                LlamaBridge.nativeFreeModel(newHandle)
-                return@launch
-            }
-
-            handle = newHandle
-            val info = parseModelInfo(
-                runCatching { LlamaBridge.nativeModelInfo(newHandle) }.getOrDefault("")
-            )
-
-            _state.update { st ->
-                if (keepConversation) {
-                    st.copy(
-                        loadingModelName = null,
-                        loadedModelPath = modelPath,
-                        modelInfo = info,
-                        error = null,
-                    )
-                } else {
-                    st.copy(
-                        screen = Screen.CHAT,
-                        loadingModelName = null,
-                        loadedModelPath = modelPath,
-                        modelInfo = info,
-                        messages = emptyList(),
-                        lastStats = null,
-                        streamingMessageId = null,
-                        error = null,
+                        error = "Nie udało się wczytać modelu: ${err.message ?: "nieznany błąd"}",
                     )
                 }
             }
         }
-    }
-
-    private fun parseModelInfo(json: String): ModelInfo? {
-        return runCatching {
-            val o = JSONObject(json)
-            if (!o.has("context")) {
-                null
-            } else {
-                ModelInfo(
-                    description = o.optString("description", ""),
-                    params = o.optLong("params", 0L),
-                    contextTrain = o.optInt("contextTrain", 0),
-                    context = o.optInt("context", 0),
-                    vocabSize = o.optInt("vocab", 0),
-                )
-            }
-        }.getOrNull()
     }
 
     // ---------------------------------------------------------------------
@@ -278,16 +249,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (text.isEmpty()) return
         if (s.isGenerating || s.loadingModelName != null) return
         if (s.screen != Screen.CHAT) return
-        if (s.loadedModelPath == null || handle == 0L) return
+        if (s.loadedModelPath == null || LocalLlmEngine.loaded.value == null) return
 
-        val h = handle
         val settings = s.settings
         val userMsg = ChatMessage(nextId++, Role.USER, text)
         val assistantId = nextId++
         val assistantMsg = ChatMessage(assistantId, Role.ASSISTANT, "")
-
-        LlamaBridge.nativeResetCancel(h)
-        generationInProgress = true
 
         _state.update {
             it.copy(
@@ -299,103 +266,76 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
 
-        // Historia liczona bez pustej wiadomości asystenta, którą właśnie dodaliśmy.
+        // Historia bez pustej wiadomości asystenta, którą właśnie dodaliśmy.
         val history = _state.value.messages.filter { it.id != assistantId }
         val promptMessages = buildList {
             if (settings.systemPrompt.isNotBlank()) {
-                add(ChatMessage(0L, Role.SYSTEM, settings.systemPrompt))
+                add(PromptMessage(Role.SYSTEM.apiName, settings.systemPrompt))
             }
-            addAll(history)
+            addAll(history.map { PromptMessage(it.role.apiName, it.content) })
         }
-        val roles = promptMessages.map { it.role.apiName }.toTypedArray()
-        val contents = promptMessages.map { it.content }.toTypedArray()
+        val params = GenerationParams(
+            temperature = settings.temperature,
+            topK = settings.topK,
+            topP = settings.topP,
+            minP = settings.minP,
+            repeatPenalty = settings.repeatPenalty,
+            maxTokens = settings.maxTokens,
+            seed = settings.seed,
+        )
 
         genScope.launch {
-            var resultJson = ""
+            var result: GenerationResult? = null
+            var thrownError: String? = null
             try {
-                val prompt = LlamaBridge.nativeApplyChatTemplate(h, roles, contents, true)
-                if (prompt.isBlank()) {
-                    _state.update {
-                        it.copy(error = "Nie udało się zbudować promptu z szablonu czatu.")
-                    }
-                } else {
-                    resultJson = LlamaBridge.nativeGenerate(
-                        handle = h,
-                        prompt = prompt,
-                        temperature = settings.temperature,
-                        topK = settings.topK,
-                        topP = settings.topP,
-                        minP = settings.minP,
-                        repeatPenalty = settings.repeatPenalty,
-                        maxTokens = settings.maxTokens,
-                        seed = settings.seed,
-                    ) { piece ->
-                        appendToMessage(assistantId, piece)
-                    }
+                result = LocalLlmEngine.chat(
+                    messages = promptMessages,
+                    enableThinking = settings.enableThinking,
+                    params = params,
+                ) { contentDelta, reasoningDelta ->
+                    appendDeltaToMessage(assistantId, contentDelta, reasoningDelta)
                 }
             } catch (t: Throwable) {
-                _state.update {
-                    it.copy(error = "Błąd generowania: ${t.message ?: t.javaClass.simpleName}")
-                }
+                thrownError = "Błąd generowania: ${t.message ?: t.javaClass.simpleName}"
             } finally {
-                finishGeneration(assistantId, resultJson)
+                finishGeneration(assistantId, result, thrownError)
             }
         }
     }
 
     fun stopGeneration() {
-        val h = handle
-        if (h != 0L) LlamaBridge.nativeCancel(h)
+        LocalLlmEngine.cancel()
     }
 
-    private fun appendToMessage(id: Long, piece: String) {
-        if (piece.isEmpty() || destroyed) return
+    private fun appendDeltaToMessage(id: Long, contentDelta: String, reasoningDelta: String) {
+        if ((contentDelta.isEmpty() && reasoningDelta.isEmpty()) || _state.value.loadingModelName != null) return
         _state.update { s ->
             s.copy(
                 messages = s.messages.map { msg ->
-                    if (msg.id == id) msg.copy(content = msg.content + piece) else msg
-                }
+                    if (msg.id == id) {
+                        msg.copy(
+                            content = msg.content + contentDelta,
+                            reasoning = msg.reasoning + reasoningDelta,
+                        )
+                    } else {
+                        msg
+                    }
+                },
             )
         }
     }
 
-    private fun finishGeneration(assistantId: Long, resultJson: String) {
-        var freeHandle = 0L
-        synchronized(lifecycleLock) {
-            generationInProgress = false
-            if (destroyed) {
-                freeHandle = deferredFreeHandle
-                deferredFreeHandle = 0L
-            }
-        }
-        if (freeHandle != 0L) {
-            LlamaBridge.nativeFreeModel(freeHandle)
-            return
-        }
-        if (destroyed) return
-
-        var errorMsg: String? = null
-        var stats: GenerationStats? = null
-        if (resultJson.isNotBlank()) {
-            runCatching {
-                val o = JSONObject(resultJson)
-                val err = o.optString("error", "")
-                if (err.isNotBlank()) errorMsg = err
-                if (o.has("generatedTokens")) {
-                    stats = GenerationStats(
-                        promptTokens = o.optInt("promptTokens", 0),
-                        generatedTokens = o.optInt("generatedTokens", 0),
-                        ms = o.optLong("ms", 0L),
-                        cancelled = o.optBoolean("cancelled", false),
-                        promptTruncated = o.optBoolean("promptTruncated", false),
-                    )
-                }
-            }
-        }
+    private fun finishGeneration(assistantId: Long, result: GenerationResult?, thrownError: String?) {
+        val stats = result?.stats
+        val errorMsg = thrownError ?: result?.error
 
         _state.update { s ->
-            val content = s.messages.firstOrNull { it.id == assistantId }?.content.orEmpty()
-            val messages = if (content.isEmpty() && (stats?.cancelled == true || errorMsg != null)) {
+            val msg = s.messages.firstOrNull { it.id == assistantId }
+            val hasText = msg != null && (msg.content.isNotEmpty() || msg.reasoning.isNotEmpty())
+            val drop = !hasText ||
+                (errorMsg != null && msg?.content.isNullOrEmpty()) ||
+                (stats?.cancelled == true && msg?.content.isNullOrEmpty() && msg?.reasoning.isNullOrEmpty())
+            val messages = if (drop) {
                 s.messages.filterNot { it.id == assistantId }
             } else {
                 s.messages
@@ -408,8 +348,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 error = errorMsg ?: s.error,
             )
         }
-
-        if (destroyed) return
 
         val toLoad = pendingLoad
         if (toLoad != null) {
@@ -445,13 +383,30 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(error = null) }
     }
 
-    fun applySettings(newSettings: GenSettings) {
+    fun applySettings(newSettingsRaw: GenSettings) {
+        val newSettings = newSettingsRaw.copy(
+            serverPort = newSettingsRaw.serverPort.coerceIn(1024, 65535),
+            threads = newSettingsRaw.threads.coerceAtLeast(1),
+        )
         val old = _state.value.settings
         val loadChanged = old.contextSize != newSettings.contextSize || old.threads != newSettings.threads
+        val serverChanged = old.serverEnabled != newSettings.serverEnabled ||
+            old.serverPort != newSettings.serverPort ||
+            old.serverApiKey != newSettings.serverApiKey
+
         store.save(newSettings)
         _state.update { it.copy(settings = newSettings, showSettings = false) }
 
-        if (loadChanged && handle != 0L) {
+        if (serverChanged) {
+            val app = getApplication<Application>()
+            if (newSettings.serverEnabled) {
+                LocalServerController.start(app, newSettings.serverPort, newSettings.serverApiKey)
+            } else {
+                LocalServerController.stop(app)
+            }
+        }
+
+        if (loadChanged && LocalLlmEngine.loaded.value != null) {
             if (_state.value.isGenerating) {
                 needsReload = true
             } else {
@@ -469,16 +424,16 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
         val model = s.models.firstOrNull { it.path == path }
         if (model == null) {
-            val h = handle
-            handle = 0L
-            if (h != 0L) LlamaBridge.nativeFreeModel(h)
-            _state.update {
-                it.copy(
-                    loadedModelPath = null,
-                    modelInfo = null,
-                    messages = emptyList(),
-                    screen = Screen.MODELS,
-                )
+            viewModelScope.launch(Dispatchers.IO) {
+                LocalLlmEngine.unload()
+                _state.update {
+                    it.copy(
+                        loadedModelPath = null,
+                        modelInfo = null,
+                        messages = emptyList(),
+                        screen = Screen.MODELS,
+                    )
+                }
             }
             return
         }
@@ -486,23 +441,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
-        var freeNow = 0L
-        synchronized(lifecycleLock) {
-            destroyed = true
-            val h = handle
-            handle = 0L
-            if (h != 0L) {
-                if (generationInProgress) {
-                    deferredFreeHandle = h
-                    LlamaBridge.nativeCancel(h)
-                } else {
-                    freeNow = h
-                }
-            }
-        }
-        if (freeNow != 0L) {
-            LlamaBridge.nativeFreeModel(freeNow)
-        }
+        LocalLlmEngine.cancel()
+        genScope.cancel()
         super.onCleared()
     }
 }

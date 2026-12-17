@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -18,6 +19,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -29,8 +31,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.localllm.data.GenSettings
+import com.localllm.server.ServerState
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -38,12 +42,14 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsSheet(
     settings: GenSettings,
+    server: ServerState,
     isGenerating: Boolean,
     onDismiss: () -> Unit,
     onApply: (GenSettings) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var draft by remember(settings) { mutableStateOf(settings) }
+    var portText by remember(settings) { mutableStateOf(settings.serverPort.toString()) }
     val maxThreads = remember { Runtime.getRuntime().availableProcessors().coerceAtLeast(1) }
     val loadChanged = draft.contextSize != settings.contextSize || draft.threads != settings.threads
 
@@ -138,6 +144,25 @@ fun SettingsSheet(
             )
             Spacer(Modifier.height(8.dp))
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Myślenie (Qwen3, DeepSeek...)", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        text = "Pokazuje rozumowanie w osobnym, zwijanym bloku. Wyłączenie zwykle przyspiesza odpowiedzi.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = draft.enableThinking,
+                    onCheckedChange = { draft = draft.copy(enableThinking = it) },
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+
             SettingSlider(
                 title = "Temperatura",
                 value = String.format(Locale.getDefault(), "%.2f", draft.temperature) +
@@ -184,13 +209,99 @@ fun SettingsSheet(
                 },
             )
 
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(16.dp))
+
+            Text(
+                text = "Serwer LAN (API OpenAI)",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Udostępnij model w sieci lokalnej", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        text = "Zgodny z OpenAI API: /v1/models i /v1/chat/completions (także streaming SSE). " +
+                            "Działa w tle po zgaszeniu ekranu.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = draft.serverEnabled,
+                    onCheckedChange = { draft = draft.copy(serverEnabled = it) },
+                )
+            }
+
+            if (draft.serverEnabled) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = portText,
+                    onValueChange = { value ->
+                        portText = value.filter { it.isDigit() }.take(5)
+                    },
+                    label = { Text("Port") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    supportingText = { Text("Zakres 1024-65535, domyślnie 8080") },
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = draft.serverApiKey,
+                    onValueChange = { draft = draft.copy(serverApiKey = it) },
+                    label = { Text("Klucz API (opcjonalny)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    supportingText = { Text("Jeśli ustawisz klucz, klienci muszą wysyłać nagłówek Authorization: Bearer ...") },
+                )
+                Spacer(Modifier.height(8.dp))
+
+                if (server.running) {
+                    Text(
+                        text = buildString {
+                            append("Serwer działa")
+                            if (!server.model.isNullOrBlank()) append(" • model: ${server.model}")
+                            if (server.urls.isNotEmpty()) {
+                                append("\n")
+                                append(server.urls.joinToString("\n"))
+                            }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                } else if (server.error != null) {
+                    Text(
+                        text = "Błąd serwera: ${server.error}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                } else {
+                    Text(
+                        text = "Serwer uruchomi się po kliknięciu Zastosuj.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
             Spacer(Modifier.height(20.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
             ) {
                 TextButton(onClick = onDismiss) { Text("Anuluj") }
-                Button(onClick = { onApply(draft) }) { Text("Zastosuj") }
+                Button(
+                    onClick = {
+                        val port = portText.toIntOrNull()?.coerceIn(1024, 65535) ?: settings.serverPort
+                        onApply(draft.copy(serverPort = port, serverApiKey = draft.serverApiKey.trim()))
+                    },
+                ) { Text("Zastosuj") }
             }
         }
     }

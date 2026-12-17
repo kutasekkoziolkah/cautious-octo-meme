@@ -5,6 +5,7 @@
 #include <android/log.h>
 
 #include <llama.h>
+#include <ggml.h>
 
 #include <algorithm>
 #include <atomic>
@@ -33,6 +34,7 @@ struct Session {
     int n_ctx = 0;
     int n_batch = 0;
     int n_threads = 0;
+    std::vector<llama_token> kv_tokens;
     std::atomic<bool> cancel{false};
 };
 
@@ -247,19 +249,32 @@ Java_com_localllm_llm_LlamaBridge_nativeLoadModel(
     session->model = model;
     session->vocab = llama_model_get_vocab(model);
 
-    llama_context_params ctx_params = llama_context_default_params();
-    ctx_params.n_ctx = static_cast<uint32_t>(ctx_size);
-    ctx_params.n_batch = static_cast<uint32_t>(std::min(ctx_size, MAX_BATCH_SIZE));
-    ctx_params.n_ubatch = ctx_params.n_batch;
-    ctx_params.n_threads = threads;
-    ctx_params.n_threads_batch = threads;
-    ctx_params.no_perf = true;
-    ctx_params.abort_callback = [](void* data) -> bool {
-        return static_cast<Session*>(data)->cancel.load();
+    auto create_context = [&](bool quantized_kv) -> llama_context* {
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx = static_cast<uint32_t>(ctx_size);
+        ctx_params.n_batch = static_cast<uint32_t>(std::min(ctx_size, MAX_BATCH_SIZE));
+        ctx_params.n_ubatch = static_cast<uint32_t>(std::min<int>(static_cast<int>(ctx_params.n_batch), 256));
+        ctx_params.n_threads = threads;
+        ctx_params.n_threads_batch = threads;
+        ctx_params.no_perf = true;
+        if (quantized_kv) {
+            // Szybsza i mniejsza pamięć KV. W razie problemów poniżej jest fallback do F16.
+            ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            ctx_params.type_k = GGML_TYPE_Q8_0;
+            ctx_params.type_v = GGML_TYPE_Q8_0;
+        }
+        ctx_params.abort_callback = [](void* data) -> bool {
+            return static_cast<Session*>(data)->cancel.load();
+        };
+        ctx_params.abort_callback_data = session;
+        return llama_init_from_model(model, ctx_params);
     };
-    ctx_params.abort_callback_data = session;
 
-    llama_context* ctx = llama_init_from_model(model, ctx_params);
+    llama_context* ctx = create_context(true);
+    if (ctx == nullptr) {
+        LOGW("Nie udało się utworzyć kontekstu z KV Q8_0 + flash attention, próbuję F16");
+        ctx = create_context(false);
+    }
     if (ctx == nullptr) {
         g_last_error = "nie udało się utworzyć kontekstu modelu (za mało pamięci RAM dla wybranego rozmiaru kontekstu)";
         LOGE("Nie udało się utworzyć kontekstu (n_ctx=%d)", ctx_size);
@@ -302,7 +317,8 @@ Java_com_localllm_llm_LlamaBridge_nativeCancel(JNIEnv*, jobject, jlong handle) {
 
 JNIEXPORT jstring JNICALL
 Java_com_localllm_llm_LlamaBridge_nativeApplyChatTemplate(
-        JNIEnv* env, jobject, jlong handle, jobjectArray jroles, jobjectArray jcontents, jboolean add_assistant) {
+        JNIEnv* env, jobject, jlong handle, jobjectArray jroles, jobjectArray jcontents,
+        jboolean add_assistant, jboolean enable_thinking) {
     auto* session = reinterpret_cast<Session*>(handle);
     if (session == nullptr || session->model == nullptr) {
         return utf8_to_jstring(env, "");
@@ -320,6 +336,31 @@ Java_com_localllm_llm_LlamaBridge_nativeApplyChatTemplate(
         contents[static_cast<size_t>(i)] = jstring_to_utf8(env, jc);
         if (jr) env->DeleteLocalRef(jr);
         if (jc) env->DeleteLocalRef(jc);
+    }
+
+    const char* raw_tmpl = llama_model_chat_template(session->model, nullptr);
+    const std::string tmpl_str = raw_tmpl != nullptr ? raw_tmpl : "";
+
+    // Qwen3 i podobne modele obsługują miękkie wyłączanie myślenia przez /no_think.
+    // Nie przekazujemy kwargsów do szablonu (C API ich nie ma), więc dopisujemy znacznik
+    // do ostatniej wiadomości użytkownika.
+    if (enable_thinking != JNI_TRUE && n > 0 &&
+        tmpl_str.find("enable_thinking") != std::string::npos) {
+        int target = -1;
+        for (jsize i = n - 1; i >= 0; --i) {
+            if (roles[static_cast<size_t>(i)] == "user") {
+                target = static_cast<int>(i);
+                break;
+            }
+        }
+        if (target < 0) target = static_cast<int>(n) - 1;
+        auto& c = contents[static_cast<size_t>(target)];
+        if (c.find("/no_think") == std::string::npos) {
+            c += " /no_think";
+        }
+    }
+
+    for (jsize i = 0; i < n; ++i) {
         total_chars += roles[i].size() + contents[i].size();
     }
 
@@ -329,19 +370,18 @@ Java_com_localllm_llm_LlamaBridge_nativeApplyChatTemplate(
         messages[static_cast<size_t>(i)].content = contents[static_cast<size_t>(i)].c_str();
     }
 
-    const char* tmpl = llama_model_chat_template(session->model, nullptr);
     std::string result;
     bool ok = false;
 
-    if (tmpl != nullptr && n > 0) {
+    if (!tmpl_str.empty() && n > 0) {
         std::vector<char> buffer(total_chars * 2 + 1024);
         int32_t written = llama_chat_apply_template(
-                tmpl, messages.data(), static_cast<size_t>(n),
+                raw_tmpl, messages.data(), static_cast<size_t>(n),
                 add_assistant == JNI_TRUE, buffer.data(), static_cast<int32_t>(buffer.size()));
         if (written > static_cast<int32_t>(buffer.size())) {
             buffer.resize(static_cast<size_t>(written) + 1);
             written = llama_chat_apply_template(
-                    tmpl, messages.data(), static_cast<size_t>(n),
+                    raw_tmpl, messages.data(), static_cast<size_t>(n),
                     add_assistant == JNI_TRUE, buffer.data(), static_cast<int32_t>(buffer.size()));
         }
         if (written > 0) {
@@ -361,6 +401,17 @@ Java_com_localllm_llm_LlamaBridge_nativeApplyChatTemplate(
         }
         if (add_assistant == JNI_TRUE) {
             result += "<|im_start|>assistant\n";
+        }
+    }
+
+    // Jeśli szablon wstępnie otworzył blok myślenia, przy wyłączonym myśleniu
+    // zamykamy go od razu pustą treścią, żeby model przeszedł do odpowiedzi.
+    if (enable_thinking != JNI_TRUE) {
+        const std::string open_tag = "<think>";
+        if (result.size() >= open_tag.size() &&
+            result.compare(result.size() - open_tag.size(), open_tag.size(), open_tag) == 0) {
+            result.resize(result.size() - open_tag.size());
+            result += "\n\n";
         }
     }
 
@@ -385,13 +436,14 @@ Java_com_localllm_llm_LlamaBridge_nativeGenerate(
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - t_start).count();
     };
-    auto make_stats = [&](int prompt_tokens, int generated, bool cancelled, bool truncated) -> jstring {
-        char buf[256];
+    auto make_stats = [&](int prompt_tokens, int generated, bool cancelled, bool truncated,
+                          int cached_tokens) -> jstring {
+        char buf[320];
         std::snprintf(buf, sizeof(buf),
                       "{\"promptTokens\":%d,\"generatedTokens\":%d,\"ms\":%lld,"
-                      "\"cancelled\":%s,\"promptTruncated\":%s}",
+                      "\"cancelled\":%s,\"promptTruncated\":%s,\"cachedTokens\":%d}",
                       prompt_tokens, generated, elapsed_ms(),
-                      cancelled ? "true" : "false", truncated ? "true" : "false");
+                      cancelled ? "true" : "false", truncated ? "true" : "false", cached_tokens);
         return utf8_to_jstring(env, buf);
     };
 
@@ -405,7 +457,7 @@ Java_com_localllm_llm_LlamaBridge_nativeGenerate(
 
     if (session->cancel.load()) {
         env->DeleteLocalRef(callback_class);
-        return make_stats(0, 0, true, false);
+        return make_stats(0, 0, true, false, 0);
     }
 
     const std::string prompt = jstring_to_utf8(env, jprompt);
@@ -449,8 +501,33 @@ Java_com_localllm_llm_LlamaBridge_nativeGenerate(
     }
     const int n_prompt_tokens = static_cast<int>(tokens.size());
 
-    // Czyścimy pamięć KV przed nową rozmową (historia jest zawsze budowana od nowa).
-    llama_memory_clear(llama_get_memory(session->ctx), true);
+    // Wykorzystanie wspólnego prefiksu z poprzedniego wywołania (cache KV).
+    // Historia czatu rośnie z każdą turą, więc zwykle przeliczamy tylko nowy fragment.
+    size_t common = 0;
+    const size_t max_common = std::min(tokens.size(), session->kv_tokens.size());
+    while (common < max_common && tokens[common] == session->kv_tokens[common]) {
+        ++common;
+    }
+    if (common == tokens.size() && common > 0) {
+        // Musimy przeliczyć ostatni token promptu, żeby otrzymać logity do próbkowania.
+        --common;
+    }
+    llama_memory_t memory = llama_get_memory(session->ctx);
+    if (common > 0) {
+        if (!llama_memory_seq_rm(memory, 0, static_cast<llama_pos>(common), -1)) {
+            common = 0;
+        }
+    }
+    if (common == 0) {
+        llama_memory_clear(memory, true);
+        session->kv_tokens.clear();
+    } else {
+        session->kv_tokens.resize(common);
+    }
+    const int cached_tokens = static_cast<int>(common);
+    if (cached_tokens > 0) {
+        LOGI("Ponowne użycie %d tokenów z cache KV (prompt: %d)", cached_tokens, n_prompt_tokens);
+    }
 
     // Łańcuch samplerów.
     auto chain_params = llama_sampler_chain_default_params();
@@ -515,10 +592,10 @@ Java_com_localllm_llm_LlamaBridge_nativeGenerate(
     bool cancelled = false;
     std::string error;
 
-    // 1. Przetwarzanie promptu w kawałkach po n_batch tokenów.
+    // 1. Przetwarzanie promptu w kawałkach po n_batch tokenów (tylko od wspólnego prefiksu).
     const int n_batch = session->n_batch > 0 ? session->n_batch : MAX_BATCH_SIZE;
-    int pos = 0;
-    for (int off = 0; off < n_prompt_tokens && error.empty(); off += n_batch) {
+    int pos = static_cast<int>(common);
+    for (int off = static_cast<int>(common); off < n_prompt_tokens && error.empty(); off += n_batch) {
         if (session->cancel.load()) { cancelled = true; break; }
 
         const int chunk = std::min(n_batch, n_prompt_tokens - off);
@@ -540,8 +617,10 @@ Java_com_localllm_llm_LlamaBridge_nativeGenerate(
         }
 
         const int rc = llama_process(session->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
-        if (rc == 2) { cancelled = true; break; }
-        if (rc != 0) { error = format_context_error(rc); break; }
+        if (rc == 2) { cancelled = true; session->kv_tokens.clear(); break; }
+        if (rc != 0) { error = format_context_error(rc); session->kv_tokens.clear(); break; }
+        session->kv_tokens.insert(session->kv_tokens.end(),
+                                  tokens.begin() + off, tokens.begin() + off + chunk);
         pos += chunk;
     }
 
@@ -589,8 +668,9 @@ Java_com_localllm_llm_LlamaBridge_nativeGenerate(
         llama_batch_ext_set_output_logits(batch, idx, true);
 
         const int rc = llama_process(session->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
-        if (rc == 2) { cancelled = true; break; }
-        if (rc != 0) { error = format_context_error(rc); break; }
+        if (rc == 2) { cancelled = true; session->kv_tokens.clear(); break; }
+        if (rc != 0) { error = format_context_error(rc); session->kv_tokens.clear(); break; }
+        session->kv_tokens.push_back(token);
         ++pos;
 
         if (session->cancel.load()) { cancelled = true; break; }
@@ -612,7 +692,7 @@ Java_com_localllm_llm_LlamaBridge_nativeGenerate(
     if (!error.empty()) {
         return error_json(env, error);
     }
-    return make_stats(n_prompt_tokens, generated, cancelled, truncated);
+    return make_stats(n_prompt_tokens, generated, cancelled, truncated, cached_tokens);
 }
 
 JNIEXPORT jstring JNICALL

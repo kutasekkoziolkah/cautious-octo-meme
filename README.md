@@ -11,10 +11,17 @@ bez internetu i bez żadnego serwera.
 - Czat z odpowiedziami strumieniowymi (token po tokenie), obsługą polskich znaków i emoji (poprawne sklejanie UTF-8).
 - Zatrzymywanie generowania (także w trakcie przetwarzania promptu).
 - Szablon czatu brany z metadanych modelu (`llama_model_chat_template`), z fallbackiem na ChatML.
+- Obsługa bloków `<think> ... </think>`: rozumowanie jest oddzielane od odpowiedzi i pokazywane w zwijanym bloku,
+  a przełącznik **Myślenie** w ustawieniach pozwala je wyłączyć (np. `/no_think` dla Qwen3), co przyspiesza odpowiedzi.
+- Optymalizacje llama.cpp: ponowne użycie prefixu KV cache między turami (przeliczany jest tylko nowy fragment),
+  kwantyzacja KV cache do Q8_0, flash attention oraz domyślny dobór wątków pod rdzenie wydajne (big/mid).
+- Wbudowany **serwer LAN zgodny z OpenAI API** (`/v1/models`, `/v1/chat/completions` ze strumieniowaniem SSE, `/health`),
+  działający w usłudze pierwszego planu także przy zgaszonym ekranie i niezależnie od otwartego czatu.
+  Opcjonalny klucz API (Bearer) i konfigurowalny port; modele są wczytywane na żądanie.
 - Ustawienia: prompt systemowy, temperatura, top-K, top-P, min-P, kara za powtarzanie, maks. liczba tokenów,
-  rozmiar kontekstu (2K/4K/8K/16K), liczba wątków CPU.
+  rozmiar kontekstu (2K/4K/8K/16K), liczba wątków CPU, serwer LAN (port, klucz API).
 - Pamiętanie ustawień między uruchomieniami, ciemny motyw i Material You (dynamiczne kolory).
-- Statystyki po odpowiedzi: liczba tokenów, tokeny/s, informacja o skróceniu kontekstu.
+- Statystyki po odpowiedzi: liczba tokenów, tokeny/s, tokeny z cache KV, informacja o skróceniu kontekstu.
 - Automatyczne budowanie APK przez **GitHub Actions**.
 
 ## Szybki start – budowanie na GitHubie (zalecane)

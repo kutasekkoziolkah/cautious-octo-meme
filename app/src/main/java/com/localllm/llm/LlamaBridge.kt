@@ -20,6 +20,7 @@ object LlamaBridge {
         roles: Array<String>,
         contents: Array<String>,
         addAssistant: Boolean,
+        enableThinking: Boolean,
     ): String
 
     external fun nativeGenerate(

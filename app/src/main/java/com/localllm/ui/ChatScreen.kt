@@ -1,5 +1,6 @@
 package com.localllm.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +26,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
@@ -76,9 +79,9 @@ fun ChatScreen(
 ) {
     val listState = rememberLazyListState()
     var input by rememberSaveable { mutableStateOf("") }
-    val lastContentLength = state.messages.lastOrNull()?.content?.length ?: 0
+    val lastMessageLength = state.messages.lastOrNull()?.let { it.content.length + it.reasoning.length } ?: 0
 
-    LaunchedEffect(state.messages.size, lastContentLength) {
+    LaunchedEffect(state.messages.size, lastMessageLength) {
         if (state.messages.isNotEmpty()) {
             listState.scrollToItem(state.messages.lastIndex)
         }
@@ -302,6 +305,7 @@ private fun ChatEmptyState(onSuggestion: (String) -> Unit, enabled: Boolean) {
 @Composable
 private fun MessageBubble(message: ChatMessage, isStreaming: Boolean) {
     val isUser = message.role == Role.USER
+    var expanded by remember(message.id) { mutableStateOf(false) }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -326,26 +330,63 @@ private fun MessageBubble(message: ChatMessage, isStreaming: Boolean) {
                 MaterialTheme.colorScheme.onSurfaceVariant
             },
         ) {
-            if (message.content.isEmpty() && isStreaming) {
-                Text(
-                    text = "Piszę…",
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    style = MaterialTheme.typography.bodyLarge,
-                )
-            } else {
-                val cursorColor = MaterialTheme.colorScheme.primary
-                val text = buildAnnotatedString {
-                    append(message.content)
-                    if (isStreaming) {
-                        withStyle(SpanStyle(color = cursorColor)) { append("▍") }
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                if (message.reasoning.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { expanded = !expanded },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                            contentDescription = if (expanded) "Zwiń rozumowanie" else "Rozwiń rozumowanie",
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (isStreaming && message.content.isEmpty()) {
+                                "Myśli…"
+                            } else {
+                                "Rozumowanie"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    if (expanded) {
+                        Spacer(Modifier.height(6.dp))
+                        SelectionContainer {
+                            Text(
+                                text = message.reasoning,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
                     }
                 }
-                SelectionContainer {
+
+                if (message.content.isEmpty() && isStreaming) {
                     Text(
-                        text = text,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        text = "Piszę…",
                         style = MaterialTheme.typography.bodyLarge,
                     )
+                } else if (message.content.isNotEmpty()) {
+                    val cursorColor = MaterialTheme.colorScheme.primary
+                    val text = buildAnnotatedString {
+                        append(message.content)
+                        if (isStreaming) {
+                            withStyle(SpanStyle(color = cursorColor)) { append("▍") }
+                        }
+                    }
+                    SelectionContainer {
+                        Text(
+                            text = text,
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                    }
                 }
             }
         }
@@ -359,6 +400,7 @@ private fun StatsBar(stats: GenerationStats) {
         add("${stats.generatedTokens} tok.")
         add("$tps tok/s")
         if (stats.promptTokens > 0) add("prompt: ${stats.promptTokens} tok.")
+        if (stats.cachedTokens > 0) add("z cache: ${stats.cachedTokens} tok.")
         if (stats.promptTruncated) add("skrócono kontekst")
         if (stats.cancelled) add("zatrzymano")
     }.joinToString(" • ")
